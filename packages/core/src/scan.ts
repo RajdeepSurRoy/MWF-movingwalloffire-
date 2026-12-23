@@ -1,6 +1,6 @@
 import { hashCanonical } from "./canonical.js";
 import { type Channel, type Segment, cssImports, extractSegments, pageStyleRefs } from "./html.js";
-import { escapeLayers, isJson, jsonTexts } from "./json.js";
+import { escapeLayers, isJson, jsonStrings } from "./json.js";
 import type { RenderReport, RenderReports } from "./rendered.js";
 import { type RuleBundle, type Severity, regex } from "./rules.js";
 import type { ContextItem } from "./schemas.js";
@@ -65,10 +65,13 @@ function matchChannel(bundle: RuleBundle, texts: string[], channel: Channel | "t
   const units = texts
     .map((t, index) => ({ index, clean: normalize(t, true).trim(), raw: normalize(t, false).trim() }))
     .filter((u) => u.clean);
+  let previous: string | undefined;
   for (const view of VIEWS) {
     const parts = units.map((u) => view.fold(u.clean));
     const seps = units.map((u, k) => (k === 0 ? "" : groups && groups[u.index] !== groups[units[k - 1]!.index] ? GROUP_BREAK : view.sep));
     const joined = parts.map((p, k) => seps[k] + p).join("");
+    if (joined === previous) continue; // no line breaks: this view would find the same again
+    previous = joined;
     const unstripped = units.map((u, k) => seps[k] + view.fold(u.raw)).join("");
     const starts: number[] = [];
     let pos = 0;
@@ -325,9 +328,11 @@ export function analyzeContextItem(item: ContextItem, bundle: RuleBundle, render
   };
 }
 
+const fold = (text: string) => text.replace(/\s+/g, " ").trim();
+
 // Plain text and JSON. The rules run on the text as sent, on the text with its escapes undone,
-// and on the strings of a JSON document one by one. What JSON is, is decided by the content and
-// not by content_type: tool results often arrive as text/plain.
+// and on the strings of any JSON in it. What JSON is, is decided by the content and not by
+// content_type: tool results often arrive as text/plain, with words around the JSON.
 function analyzeText(
   item: ContextItem,
   bundle: RuleBundle,
@@ -338,22 +343,24 @@ function analyzeText(
   fingerprint: string,
 ): ItemAnalysis {
   const { layers, more } = escapeLayers(item.content);
-  const json = isJson(item.content);
-  if (item.content_type === "application/json" && !json) {
+  const { groups, incomplete } = jsonStrings(item.content);
+  if (item.content_type === "application/json" && !isJson(item.content)) {
     // Another parser may read it differently than we do, so do not let it pass clean.
     push({ rule_id: "CTX.JSON_INVALID", severity: "soft", item_id: item.id, channel: "text", excerpt: "content sent as JSON does not parse", fingerprint });
   }
   if (more) {
     push({ rule_id: "CTX.ESCAPES_TOO_DEEP", severity: "soft", item_id: item.id, channel: "text", excerpt: `text is escaped more than ${layers.length} times`, fingerprint });
   }
+  if (incomplete) {
+    push({ rule_id: "CTX.JSON_SEARCH_LIMIT", severity: "soft", item_id: item.id, channel: "text", excerpt: "too many unmatched brackets to find the JSON in this text", fingerprint });
+  }
   layers.forEach(zeroWidth);
 
-  const strings = json ? jsonTexts(item.content) : [];
   const results = [item.content, ...layers].map((t) => matchChannel(bundle, [t], "text", item.id));
-  if (strings.length > 0) results.push(matchChannel(bundle, strings.map((s) => s.text), "text", item.id, strings.map((s) => s.group)));
+  if (groups.length > 0) results.push(matchChannel(bundle, groups.flat(), "text", item.id, groups.flatMap((g, i) => g.map(() => i))));
 
   // The item stays one span, whatever string the match was in: what an instruction in one field
-  // is about is often named in another. The unescaped text is added so values can be found in it.
+  // is about is often named in another. Every unescaped layer is added so values can be found in it.
   let mark: Mark | undefined;
   for (const r of results) {
     r.findings.forEach(push);
@@ -363,17 +370,17 @@ function analyzeText(
       for (const id of m.rules) mark.rules.add(id);
     }
   }
-  const unescaped = layers.at(-1);
-  const text = unescaped === undefined ? item.content : `${item.content}\n${unescaped}`;
-  const lines = item.content.split(/\n+/).filter((t) => t.trim());
+  const text = [item.content, ...layers].join("\n");
   return {
     findings,
     spans: spansFrom([{ channel: "text", text, how: "" }], new Map(mark && [[0, mark]])),
     ...(withTexts && {
-      texts: lines.flatMap((t) => {
-        const last = escapeLayers(t).layers.at(-1);
-        return last === undefined ? [t] : [t, last.replace(/\s+/g, " ").trim()];
-      }),
+      texts: [
+        ...new Set([
+          ...item.content.split(/\n+/).flatMap((line) => [line, ...escapeLayers(line).layers.map(fold)]),
+          ...groups.flatMap((g) => [...g.map(fold), fold(g.join(" "))]),
+        ]),
+      ].filter((t) => t.trim()),
     }),
   };
 }

@@ -58,7 +58,7 @@ Read and tested on 2026-12-23 against policy 1.6.0, bundle 1.8.0:
 | A pending approval expires after 15 minutes | Too short for a person to notice and answer | G4 |
 | A tenant has one kind of API key | An agent that finds the gateway's key could approve its own actions | G4 |
 
-Speed is acceptable: a check with 200 stored items of about 9 KB took 83 ms on this laptop, 100 items 43 ms. Since the JSON fix, 200 JSON items of about 8 KB take 170 ms, or 260 ms when their text has line breaks (about 70 ms before). That is over the 50 ms target only in long sessions (roughly 40 or more such items), so we measure it in G5 and don't optimise first.
+Speed is acceptable: a check with 200 stored items of about 9 KB took 83 ms on this laptop, 100 items 43 ms. Since the JSON fix, scanning JSON takes 2 to 4 times as long: 200 items of about 8 KB took 290–480 ms, against 120–135 ms for the old scanner in the same run. That is over the 50 ms target only in long sessions (roughly 20 or more such items), so we measure it in G5 and don't optimise first.
 
 ## Design
 
@@ -175,7 +175,7 @@ Each ends in one or more pull requests with CI green. They are ordered by depend
 Settle D1–D3 below.
 
 ### G1: Make the core generic
-1. **Fix the JSON gap first, as its own pull request.** *Code done 2026-12-23.* Text is scanned as sent, with its escapes undone (up to 4 layers), and string by string when it is JSON, whatever `content_type` says. Content sent as `application/json` that doesn't parse is scanned and held (`CTX.JSON_INVALID`), and so is text with more layers (`CTX.ESCAPES_TOO_DEEP`).
+1. **Fix the JSON gap first, as its own pull request.** *Code done 2026-12-23.* Text is scanned as sent, with its escapes undone (up to 4 layers), and string by string for any JSON in it, whatever `content_type` says; strings under the same field names are also read together, so an instruction can't be split over content blocks. Content sent as `application/json` that doesn't parse is scanned and held (`CTX.JSON_INVALID`), and so is text with more layers (`CTX.ESCAPES_TOO_DEEP`).
 2. Optional payment fields in the mandate, with the per-family requirements.
 3. The action-family table, with payments moved into it unchanged.
 4. `tool.read`.

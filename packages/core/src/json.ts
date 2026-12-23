@@ -42,45 +42,101 @@ export function isJson(text: string): boolean {
   }
 }
 
-// A string in a JSON document. Neighbouring strings of one array share a `group`: together they
-// can be one piece of writing (an array of lines). Values of different fields never do.
-export interface JsonText {
-  text: string;
-  group: number;
+// The strings that sit at one place in a document's structure: under the same field names, however
+// many arrays and siblings are between them. An agent reads them one after the other (the lines
+// of an array, the `text` of every content block), so an instruction can be split over them.
+// Strings under different field names are never read as one text.
+interface Place {
+  texts: string[];
+  fields: Map<string, Place>;
 }
 
-// Every string of a valid JSON document in document order: values and (once each) object keys,
-// and the strings of JSON held inside a string. Read from the source, not from JSON.parse, which
-// drops all but the last of duplicate keys while the agent sees every one.
-export function jsonTexts(json: string): JsonText[] {
-  const out: JsonText[] = [];
+export interface JsonStrings {
+  // One group per place, and one per distinct object key.
+  groups: string[][];
+  // The search for JSON inside other text gave up: some of it may not have been read.
+  incomplete: boolean;
+}
+
+// Every string of the JSON in a text: the text itself when it is JSON, or else each JSON document
+// inside it ("Found 2 messages: [...]", one document per line), and those inside its strings.
+// Read from the source, not from JSON.parse, which drops all but the last of duplicate keys while
+// the agent sees every one.
+export function jsonStrings(content: string): JsonStrings {
+  const places: Place[] = [];
   const keys = new Set<string>();
-  let group = 0;
-  const walk = (src: string, depth: number) => {
-    let end = -1; // where the previous string value ended; -1 when nothing can continue it
-    for (let at = src.indexOf('"'); at !== -1; ) {
-      let close = at + 1;
-      while (src[close] !== '"') close += src[close] === "\\" ? 2 : 1;
-      const text = unescapeOnce(src.slice(at + 1, close));
-      let after = close + 1;
-      while (after < src.length && /\s/.test(src[after]!)) after++;
-      if (src[after] === ":") {
-        if (!keys.has(text)) {
-          keys.add(text);
-          out.push({ text, group: ++group });
-        }
-        end = -1;
-      } else if (depth < MAX_ESCAPE_LAYERS && /^\s*["[{]/.test(text) && isJson(text)) {
-        walk(text, depth + 1);
-        end = -1;
+  const place = (): Place => {
+    const p: Place = { texts: [], fields: new Map() };
+    places.push(p);
+    return p;
+  };
+  // Characters the search may look at. Brackets that never close would otherwise make it
+  // quadratic.
+  let budget = 8 * content.length + 1_000_000;
+
+  const read = (text: string, at: Place, depth: number): boolean => {
+    if (isJson(text)) {
+      walk(withoutBom(text), at, depth);
+      return true;
+    }
+    const bracket = /[[{]/g;
+    for (let m = bracket.exec(text); m && budget > 0; m = bracket.exec(text)) {
+      const from = m.index;
+      const end = closingBracket(text, from);
+      budget -= (end === -1 ? text.length : end) - from + 1;
+      const region = end === -1 ? "" : text.slice(from, end + 1);
+      if (region === "" || !isJson(region)) continue;
+      walk(region, at, depth);
+      bracket.lastIndex = end + 1;
+    }
+    return false;
+  };
+
+  // `json` is valid JSON.
+  const walk = (json: string, root: Place, depth: number) => {
+    const open: Place[] = [];
+    let field: Place | null = null; // where the value after `"key":` belongs
+    const token = /["{}[\],]/g;
+    for (let m = token.exec(json); m; m = token.exec(json)) {
+      const here: Place = field ?? open.at(-1) ?? root;
+      if (m[0] === "{" || m[0] === "[") {
+        open.push(here);
+        field = null;
+      } else if (m[0] === "}" || m[0] === "]") {
+        open.pop();
+        field = null;
+      } else if (m[0] === ",") {
+        field = null;
       } else {
-        if (end === -1 || !/^\s*,\s*$/.test(src.slice(end, at))) group++;
-        out.push({ text, group });
-        end = close + 1;
+        let close = m.index + 1;
+        while (json[close] !== '"') close += json[close] === "\\" ? 2 : 1;
+        const text = unescapeOnce(json.slice(m.index + 1, close));
+        const colon = /\s*:/y;
+        colon.lastIndex = close + 1;
+        token.lastIndex = close + 1;
+        if (colon.test(json)) {
+          keys.add(text);
+          field = here.fields.get(text) ?? place();
+          here.fields.set(text, field);
+        } else if (!(depth < MAX_ESCAPE_LAYERS && /["[{]/.test(text) && read(text, here, depth + 1))) {
+          here.texts.push(text);
+        }
       }
-      at = src.indexOf('"', close + 1);
     }
   };
-  walk(withoutBom(json), 1);
-  return out;
+  read(content, place(), 1);
+  return { groups: [...places.map((p) => p.texts), ...[...keys].map((k) => [k])].filter((g) => g.length > 0), incomplete: budget <= 0 };
+}
+
+// Where the bracket at `from` closes, or -1. Brackets inside strings do not count.
+function closingBracket(text: string, from: number): number {
+  let depth = 0;
+  for (let i = from; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++;
+    } else if (c === "{" || c === "[") depth++;
+    else if ((c === "}" || c === "]") && --depth === 0) return i;
+  }
+  return -1;
 }
