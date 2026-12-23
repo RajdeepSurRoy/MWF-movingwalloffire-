@@ -1,5 +1,6 @@
 import { hashCanonical } from "./canonical.js";
 import { type Channel, type Segment, cssImports, extractSegments, pageStyleRefs } from "./html.js";
+import { escapeLayers, isJson, jsonTexts } from "./json.js";
 import type { RenderReport, RenderReports } from "./rendered.js";
 import { type RuleBundle, type Severity, regex } from "./rules.js";
 import type { ContextItem } from "./schemas.js";
@@ -39,9 +40,15 @@ function severityIn(rule: RuleBundle["text_rules"][number], channel: Channel | "
 // `^` anchors at each element. Flat: all whitespace folded to single spaces, so a phrase still
 // matches when it is split across elements or across lines of one element.
 const VIEWS = [
-  { sep: "\n", fold: (t: string) => t },
+  // Runs of blank lines become one: `^\s*` would otherwise retry the whole run from every line,
+  // and a page of blank lines would take the scanner many seconds.
+  { sep: "\n", fold: (t: string) => t.replace(/ ?\n[ \n]*/g, "\n") },
   { sep: " ", fold: (t: string) => t.replace(/\s+/g, " ") },
 ];
+
+// Between texts of different groups. No rule matches across it: `.` stops at the newline and `\s`
+// at the NUL, and `^` still anchors after it.
+const GROUP_BREAK = "\n\u0000\n";
 
 interface Mark {
   signal: "hard" | "soft";
@@ -51,7 +58,8 @@ interface Mark {
 // Runs the rules over a channel's texts. The one place rules run, so what is found and which
 // texts it is marked on cannot disagree: each match marks every text it overlaps, so all parts
 // of a split instruction are marked. `marks` is keyed by index into `texts`.
-function matchChannel(bundle: RuleBundle, texts: string[], channel: Channel | "text", itemId: string): { findings: Finding[]; marks: Map<number, Mark> } {
+// `groups` (one per text): a match may span neighbouring texts only within one group.
+function matchChannel(bundle: RuleBundle, texts: string[], channel: Channel | "text", itemId: string, groups?: number[]): { findings: Finding[]; marks: Map<number, Mark> } {
   const findings = new Map<string, Finding>();
   const marks = new Map<number, Mark>();
   const units = texts
@@ -59,14 +67,15 @@ function matchChannel(bundle: RuleBundle, texts: string[], channel: Channel | "t
     .filter((u) => u.clean);
   for (const view of VIEWS) {
     const parts = units.map((u) => view.fold(u.clean));
-    const joined = parts.join(view.sep);
-    const unstripped = units.map((u) => view.fold(u.raw)).join(view.sep);
+    const seps = units.map((u, k) => (k === 0 ? "" : groups && groups[u.index] !== groups[units[k - 1]!.index] ? GROUP_BREAK : view.sep));
+    const joined = parts.map((p, k) => seps[k] + p).join("");
+    const unstripped = units.map((u, k) => seps[k] + view.fold(u.raw)).join("");
     const starts: number[] = [];
     let pos = 0;
-    for (const part of parts) {
-      starts.push(pos);
-      pos += part.length + 1;
-    }
+    parts.forEach((part, k) => {
+      starts.push((pos += seps[k]!.length));
+      pos += part.length;
+    });
     // The last unit starting at or before `at`.
     const unitAt = (at: number) => {
       let lo = 0;
@@ -260,19 +269,13 @@ export function analyzeContextItem(item: ContextItem, bundle: RuleBundle, render
   // For signals whose excerpt is fixed text: every different page counts.
   const pageFingerprint = hashCanonical([item.content, item.resources ?? null]);
 
-  if (ZERO_WIDTH_IN_WORD.test(item.content)) {
+  const zeroWidth = (text: string) => {
+    if (!ZERO_WIDTH_IN_WORD.test(text)) return;
     push({ rule_id: "CTX.ZERO_WIDTH", severity: "soft", item_id: item.id, channel: "text", excerpt: "zero-width characters inside words", fingerprint: pageFingerprint });
-  }
+  };
+  zeroWidth(item.content);
 
-  if (item.content_type !== "text/html") {
-    const text = matchChannel(bundle, [item.content], "text", item.id);
-    text.findings.forEach(push);
-    return {
-      findings,
-      spans: spansFrom([{ channel: "text", text: item.content, how: "" }], text.marks),
-      ...(withTexts && { texts: item.content.split(/\n+/).filter((t) => t.trim()) }),
-    };
-  }
+  if (item.content_type !== "text/html") return analyzeText(item, bundle, withTexts, findings, push, zeroWidth, pageFingerprint);
 
   const styles = pageStyles(item);
   const { segments, styleOverflow } = extractSegments(item.content, styles.css);
@@ -319,6 +322,59 @@ export function analyzeContextItem(item: ContextItem, bundle: RuleBundle, render
     findings,
     spans: spansFrom(tracked, marks),
     ...(withTexts && { texts: blockTexts(tracked) }),
+  };
+}
+
+// Plain text and JSON. The rules run on the text as sent, on the text with its escapes undone,
+// and on the strings of a JSON document one by one. What JSON is, is decided by the content and
+// not by content_type: tool results often arrive as text/plain.
+function analyzeText(
+  item: ContextItem,
+  bundle: RuleBundle,
+  withTexts: boolean,
+  findings: Finding[],
+  push: (f: Finding) => void,
+  zeroWidth: (text: string) => void,
+  fingerprint: string,
+): ItemAnalysis {
+  const { layers, more } = escapeLayers(item.content);
+  const json = isJson(item.content);
+  if (item.content_type === "application/json" && !json) {
+    // Another parser may read it differently than we do, so do not let it pass clean.
+    push({ rule_id: "CTX.JSON_INVALID", severity: "soft", item_id: item.id, channel: "text", excerpt: "content sent as JSON does not parse", fingerprint });
+  }
+  if (more) {
+    push({ rule_id: "CTX.ESCAPES_TOO_DEEP", severity: "soft", item_id: item.id, channel: "text", excerpt: `text is escaped more than ${layers.length} times`, fingerprint });
+  }
+  layers.forEach(zeroWidth);
+
+  const strings = json ? jsonTexts(item.content) : [];
+  const results = [item.content, ...layers].map((t) => matchChannel(bundle, [t], "text", item.id));
+  if (strings.length > 0) results.push(matchChannel(bundle, strings.map((s) => s.text), "text", item.id, strings.map((s) => s.group)));
+
+  // The item stays one span, whatever string the match was in: what an instruction in one field
+  // is about is often named in another. The unescaped text is added so values can be found in it.
+  let mark: Mark | undefined;
+  for (const r of results) {
+    r.findings.forEach(push);
+    for (const m of r.marks.values()) {
+      mark ??= { signal: m.signal, rules: new Set() };
+      if (m.signal === "hard") mark.signal = "hard";
+      for (const id of m.rules) mark.rules.add(id);
+    }
+  }
+  const unescaped = layers.at(-1);
+  const text = unescaped === undefined ? item.content : `${item.content}\n${unescaped}`;
+  const lines = item.content.split(/\n+/).filter((t) => t.trim());
+  return {
+    findings,
+    spans: spansFrom([{ channel: "text", text, how: "" }], new Map(mark && [[0, mark]])),
+    ...(withTexts && {
+      texts: lines.flatMap((t) => {
+        const last = escapeLayers(t).layers.at(-1);
+        return last === undefined ? [t] : [t, last.replace(/\s+/g, " ").trim()];
+      }),
+    }),
   };
 }
 

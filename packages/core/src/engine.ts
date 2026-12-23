@@ -26,7 +26,7 @@ import {
 //      Text the parser splits at entities is read as one text.
 // 1.6: embedding sensors score claims about a bought item (REVIEW only; an enforced sensor that
 //      cannot score a claim holds the action).
-export const POLICY_VERSION = "1.6.0";
+export const POLICY_VERSION = "1.7.0";
 
 export interface EngineResult extends DecisionResult {
   // Context findings behind the decision, and how much they add to the session risk score.

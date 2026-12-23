@@ -83,7 +83,7 @@ Businesses use an SDK or the MCP gateway (§10), which wraps the agent's tool ca
 - Mandate matching, spending policy, merchant/payee allowlists (exact match — catches lookalikes).
 - **Provenance rules** evaluated on the graph (§6): a value that came from untrusted content can't become an action argument unless the mandate allows it.
 - Hash integrity between approval and execution.
-- **Hard signatures:** known injection artifacts (hidden CSS text, zero-width characters, HTML comments, instruction phrases, fake compliance notices), known-bad payload hashes, domains and merchants.
+- **Hard signatures:** known injection artifacts (hidden CSS text, zero-width characters, HTML comments, instruction phrases, fake compliance notices; in JSON and plain text, also when written with escapes), known-bad payload hashes, domains and merchants.
 - **Canary tokens:** fake secrets planted in the agent's context. If one appears in an output or action argument, data is leaking.
 - Written in a real policy language (Cedar, OPA/Rego, or a small DSL of our own) so rules can be analyzed ("does v12 loosen anything vs v11?"), versioned and scoped per tenant.
 
