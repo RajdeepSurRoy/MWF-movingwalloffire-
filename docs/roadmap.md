@@ -86,7 +86,7 @@ A proper documentation site and an improved frontend follow once design partners
 
 1. Find 3–5 design partners: teams running agents in production who will use MWF for free and report what they see.
 2. Build in this order:
-   1. integration (SDKs and the MCP gateway)
+   1. integration (SDKs and the MCP gateway) — planned in [mcp-gateway-plan.md](mcp-gateway-plan.md)
    2. the two or three attack types those partners face most
    3. sign-up and billing
 3. Improve the frontend once partners use it every day.
