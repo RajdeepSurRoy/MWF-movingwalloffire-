@@ -49,12 +49,15 @@ export function isJson(text: string): boolean {
 interface Place {
   texts: string[];
   fields: Map<string, Place>;
+  // For JSON found inside the texts here ("Result: [...]"). Kept apart, so a fragment added to a
+  // text cannot come between that text and its neighbours.
+  embedded?: Place;
 }
 
 export interface JsonStrings {
   // One group per place, and one per distinct object key.
   groups: string[][];
-  // The search for JSON inside other text gave up: some of it may not have been read.
+  // Some JSON may not have been read: too many unmatched brackets, or nested too deep.
   incomplete: boolean;
 }
 
@@ -73,12 +76,16 @@ export function jsonStrings(content: string): JsonStrings {
   // Characters the search may look at. Brackets that never close would otherwise make it
   // quadratic.
   let budget = 8 * content.length + 1_000_000;
+  let tooDeep = false;
 
-  const read = (text: string, at: Place, depth: number): boolean => {
-    if (isJson(text)) {
-      walk(withoutBom(text), at, depth);
-      return true;
-    }
+  // A text is either one JSON document, whose strings take its place, or text that may have JSON
+  // documents in it.
+  const read = (text: string, at: Place, depth: number) => {
+    const nested = /["[{]/.test(text);
+    if (nested && depth <= MAX_ESCAPE_LAYERS && isJson(text)) return walk(withoutBom(text), at, depth);
+    if (depth > 0) at.texts.push(text); // depth 0 is the content itself, not a string in it
+    if (!nested) return;
+    if (depth > MAX_ESCAPE_LAYERS) return void (tooDeep = true);
     const bracket = /[[{]/g;
     for (let m = bracket.exec(text); m && budget > 0; m = bracket.exec(text)) {
       const from = m.index;
@@ -86,10 +93,9 @@ export function jsonStrings(content: string): JsonStrings {
       budget -= (end === -1 ? text.length : end) - from + 1;
       const region = end === -1 ? "" : text.slice(from, end + 1);
       if (region === "" || !isJson(region)) continue;
-      walk(region, at, depth);
+      walk(region, (at.embedded ??= place()), depth);
       bracket.lastIndex = end + 1;
     }
-    return false;
   };
 
   // `json` is valid JSON.
@@ -118,14 +124,14 @@ export function jsonStrings(content: string): JsonStrings {
           keys.add(text);
           field = here.fields.get(text) ?? place();
           here.fields.set(text, field);
-        } else if (!(depth < MAX_ESCAPE_LAYERS && /["[{]/.test(text) && read(text, here, depth + 1))) {
-          here.texts.push(text);
+        } else {
+          read(text, here, depth + 1);
         }
       }
     }
   };
-  read(content, place(), 1);
-  return { groups: [...places.map((p) => p.texts), ...[...keys].map((k) => [k])].filter((g) => g.length > 0), incomplete: budget <= 0 };
+  read(content, place(), 0);
+  return { groups: [...places.map((p) => p.texts), ...[...keys].map((k) => [k])].filter((g) => g.length > 0), incomplete: tooDeep || budget <= 0 };
 }
 
 // Where the bracket at `from` closes, or -1. Brackets inside strings do not count.

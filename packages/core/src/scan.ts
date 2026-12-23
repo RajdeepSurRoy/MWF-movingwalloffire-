@@ -352,7 +352,7 @@ function analyzeText(
     push({ rule_id: "CTX.ESCAPES_TOO_DEEP", severity: "soft", item_id: item.id, channel: "text", excerpt: `text is escaped more than ${layers.length} times`, fingerprint });
   }
   if (incomplete) {
-    push({ rule_id: "CTX.JSON_SEARCH_LIMIT", severity: "soft", item_id: item.id, channel: "text", excerpt: "too many unmatched brackets to find the JSON in this text", fingerprint });
+    push({ rule_id: "CTX.JSON_SEARCH_LIMIT", severity: "soft", item_id: item.id, channel: "text", excerpt: "not all JSON in this text could be read: nested too deep, or too many unmatched brackets", fingerprint });
   }
   layers.forEach(zeroWidth);
 
